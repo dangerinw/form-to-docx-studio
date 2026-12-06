@@ -1,0 +1,769 @@
+import PizZip from 'pizzip';
+import Docxtemplater from 'docxtemplater';
+import { saveAs } from 'file-saver';
+import {
+  EMPTY_BAIL_INFO,
+  type ArrestOfficer,
+  type BailInfo,
+  type CaseFields,
+  type EvidencePhotos,
+} from '../types/case';
+import { formatBahtAmount, numberToThaiBahtText, parseThaiDateParts } from './thaiBaht';
+
+const DEFAULT_ARREST_TEMPLATE_URL = '/templates/arrest-template.docx';
+const DEFAULT_MAP_TEMPLATE_URL = '/templates/map-template.docx';
+const DEFAULT_BAIL_TEMPLATE_URL = '/templates/bail-template.docx';
+const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+
+export async function fetchDefaultTemplateBuffer(): Promise<ArrayBuffer> {
+  const res = await fetch(DEFAULT_ARREST_TEMPLATE_URL);
+  if (!res.ok) {
+    throw new Error(`ไม่สามารถโหลดไฟล์แม่แบบบันทึกจับกุมได้ (${res.status})`);
+  }
+  return res.arrayBuffer();
+}
+
+export async function fetchMapTemplateBuffer(): Promise<ArrayBuffer> {
+  const res = await fetch(DEFAULT_MAP_TEMPLATE_URL);
+  if (!res.ok) {
+    throw new Error(`ไม่สามารถโหลดไฟล์แม่แบบแผนผังจุดเกิดเหตุได้ (${res.status})`);
+  }
+  return res.arrayBuffer();
+}
+
+export async function fetchBailTemplateBuffer(): Promise<ArrayBuffer> {
+  const res = await fetch(DEFAULT_BAIL_TEMPLATE_URL);
+  if (!res.ok) {
+    throw new Error(`ไม่สามารถโหลดไฟล์แม่แบบคำขอประกันได้ (${res.status})`);
+  }
+  return res.arrayBuffer();
+}
+
+export function extractTemplatePlaceholders(buffer: ArrayBuffer): string[] {
+  const zip = new PizZip(buffer);
+  const xmlFiles = [
+    'word/document.xml',
+    'word/header1.xml',
+    'word/header2.xml',
+    'word/footer1.xml',
+    'word/footer2.xml',
+  ];
+  const found = new Set<string>();
+
+  for (const file of xmlFiles) {
+    const entry = zip.file(file);
+    if (!entry) continue;
+    const text = entry.asText().replace(/<[^>]+>/g, '');
+    const matches = text.match(/\{\{[^}]+\}\}/g);
+    if (matches) {
+      for (const m of matches) {
+        found.add(m.slice(2, -2).trim());
+      }
+    }
+  }
+  return Array.from(found);
+}
+
+async function dataUrlToJpegUint8Array(dataUrl: string, maxDim = 1400): Promise<Uint8Array> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์รูปภาพได้'));
+    el.src = dataUrl;
+  });
+
+  let width = img.naturalWidth || img.width;
+  let height = img.naturalHeight || img.height;
+  if (width > maxDim || height > maxDim) {
+    const ratio = Math.min(maxDim / width, maxDim / height);
+    width = Math.round(width * ratio);
+    height = Math.round(height * ratio);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('ไม่สามารถประมวลผลรูปภาพผ่าน Canvas ได้');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error('แปลงรูปภาพเป็น JPEG ไม่สำเร็จ'))),
+      'image/jpeg',
+      0.88
+    );
+  });
+
+  const buf = await blob.arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+function createStyledParagraph(
+  xmlDoc: Document,
+  text: string,
+  fontSizeHalfPt = '32',
+  align: 'center' | 'left' = 'center',
+  spacingBefore = '80',
+  spacingAfter = '20'
+): Element {
+  const p = xmlDoc.createElementNS(W_NS, 'w:p');
+  const pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+
+  const jc = xmlDoc.createElementNS(W_NS, 'w:jc');
+  jc.setAttributeNS(W_NS, 'w:val', align);
+  pPr.appendChild(jc);
+
+  const spacing = xmlDoc.createElementNS(W_NS, 'w:spacing');
+  spacing.setAttributeNS(W_NS, 'w:before', spacingBefore);
+  spacing.setAttributeNS(W_NS, 'w:after', spacingAfter);
+  pPr.appendChild(spacing);
+
+  const r = xmlDoc.createElementNS(W_NS, 'w:r');
+  const rPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+
+  const rFonts = xmlDoc.createElementNS(W_NS, 'w:rFonts');
+  rFonts.setAttributeNS(W_NS, 'w:ascii', 'TH SarabunPSK');
+  rFonts.setAttributeNS(W_NS, 'w:eastAsia', 'TH SarabunPSK');
+  rFonts.setAttributeNS(W_NS, 'w:hAnsi', 'TH SarabunPSK');
+  rFonts.setAttributeNS(W_NS, 'w:cs', 'TH SarabunPSK');
+  rPr.appendChild(rFonts);
+
+  const sz = xmlDoc.createElementNS(W_NS, 'w:sz');
+  sz.setAttributeNS(W_NS, 'w:val', fontSizeHalfPt);
+  rPr.appendChild(sz);
+
+  const szCs = xmlDoc.createElementNS(W_NS, 'w:szCs');
+  szCs.setAttributeNS(W_NS, 'w:val', fontSizeHalfPt);
+  rPr.appendChild(szCs);
+
+  const t = xmlDoc.createElementNS(W_NS, 'w:t');
+  t.setAttributeNS(XML_NS, 'xml:space', 'preserve');
+  t.textContent = text;
+
+  r.appendChild(rPr);
+  r.appendChild(t);
+  p.appendChild(pPr);
+  p.appendChild(r);
+  return p;
+}
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+
+function measureTextDxa(text: string): number {
+  if (typeof document !== 'undefined') {
+    if (!measureCtx) {
+      const c = document.createElement('canvas');
+      measureCtx = c.getContext('2d');
+    }
+    if (measureCtx) {
+      measureCtx.font = '16pt "TH SarabunPSK", sans-serif';
+      return Math.round(measureCtx.measureText(text).width * 15);
+    }
+  }
+  const baseChars = text.replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '').length;
+  return baseChars * 74;
+}
+
+const SIG_DOTS = '..............................................';
+const RIGHT_COL_DXA = 4440;
+
+function getDotCenterOffsetDxa(): number {
+  return measureTextDxa('ลงชื่อ') + Math.round(measureTextDxa(SIG_DOTS) / 2);
+}
+
+function computeLeftTabForCenter(text: string, centerDxa: number, minPosDxa: number): number {
+  const half = Math.round(measureTextDxa(text) / 2);
+  return Math.max(minPosDxa, centerDxa - half);
+}
+
+function createTabSigPairParagraphs(
+  xmlDoc: Document,
+  leftSig: string,
+  rightSig: string | null,
+  leftName: string,
+  rightName: string | null
+): [Element, Element] {
+  const makeRun = (text: string, withTab: boolean) => {
+    const r = xmlDoc.createElementNS(W_NS, 'w:r');
+    const rPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+
+    const rf = xmlDoc.createElementNS(W_NS, 'w:rFonts');
+    rf.setAttributeNS(W_NS, 'w:ascii', 'TH SarabunPSK');
+    rf.setAttributeNS(W_NS, 'w:eastAsia', 'TH SarabunPSK');
+    rf.setAttributeNS(W_NS, 'w:hAnsi', 'TH SarabunPSK');
+    rf.setAttributeNS(W_NS, 'w:cs', 'TH SarabunPSK');
+    rPr.appendChild(rf);
+
+    const sz = xmlDoc.createElementNS(W_NS, 'w:sz');
+    sz.setAttributeNS(W_NS, 'w:val', '32');
+    rPr.appendChild(sz);
+
+    const szCs = xmlDoc.createElementNS(W_NS, 'w:szCs');
+    szCs.setAttributeNS(W_NS, 'w:val', '32');
+    rPr.appendChild(szCs);
+    rPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:cs'));
+
+    r.appendChild(rPr);
+    if (withTab) {
+      r.appendChild(xmlDoc.createElementNS(W_NS, 'w:tab'));
+    }
+    const t = xmlDoc.createElementNS(W_NS, 'w:t');
+    t.setAttributeNS(XML_NS, 'xml:space', 'preserve');
+    t.textContent = text;
+    r.appendChild(t);
+    return r;
+  };
+
+  // Line 1: ลงชื่อ... left (0) + left-tab(RIGHT_COL_DXA) right
+  const p1 = xmlDoc.createElementNS(W_NS, 'w:p');
+  const p1Pr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+  const p1Tabs = xmlDoc.createElementNS(W_NS, 'w:tabs');
+  const p1Tab = xmlDoc.createElementNS(W_NS, 'w:tab');
+  p1Tab.setAttributeNS(W_NS, 'w:val', 'left');
+  p1Tab.setAttributeNS(W_NS, 'w:pos', String(RIGHT_COL_DXA));
+  p1Tabs.appendChild(p1Tab);
+  p1Pr.appendChild(p1Tabs);
+
+  const p1Sp = xmlDoc.createElementNS(W_NS, 'w:spacing');
+  p1Sp.setAttributeNS(W_NS, 'w:before', '120');
+  p1Sp.setAttributeNS(W_NS, 'w:after', '0');
+  p1Pr.appendChild(p1Sp);
+
+  const p1Jc = xmlDoc.createElementNS(W_NS, 'w:jc');
+  p1Jc.setAttributeNS(W_NS, 'w:val', 'left');
+  p1Pr.appendChild(p1Jc);
+  p1.appendChild(p1Pr);
+
+  p1.appendChild(makeRun(leftSig, false));
+  if (rightSig) p1.appendChild(makeRun(rightSig, true));
+
+  // Line 2: (name) positioned via left-tabs centered on each dotted line
+  const dotCenter = getDotCenterOffsetDxa();
+  const leftPos = computeLeftTabForCenter(leftName, dotCenter, 0);
+  const leftEnd = leftPos + measureTextDxa(leftName);
+  const rightPos = rightName
+    ? computeLeftTabForCenter(rightName, RIGHT_COL_DXA + dotCenter, leftEnd + 240)
+    : RIGHT_COL_DXA + dotCenter;
+
+  const p2 = xmlDoc.createElementNS(W_NS, 'w:p');
+  const p2Pr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+  const p2Tabs = xmlDoc.createElementNS(W_NS, 'w:tabs');
+
+  if (leftPos > 0) {
+    const cTab1 = xmlDoc.createElementNS(W_NS, 'w:tab');
+    cTab1.setAttributeNS(W_NS, 'w:val', 'left');
+    cTab1.setAttributeNS(W_NS, 'w:pos', String(leftPos));
+    p2Tabs.appendChild(cTab1);
+  }
+
+  if (rightName) {
+    const cTab2 = xmlDoc.createElementNS(W_NS, 'w:tab');
+    cTab2.setAttributeNS(W_NS, 'w:val', 'left');
+    cTab2.setAttributeNS(W_NS, 'w:pos', String(rightPos));
+    p2Tabs.appendChild(cTab2);
+  }
+  if (p2Tabs.childNodes.length > 0) {
+    p2Pr.appendChild(p2Tabs);
+  }
+
+  const p2Sp = xmlDoc.createElementNS(W_NS, 'w:spacing');
+  p2Sp.setAttributeNS(W_NS, 'w:before', '0');
+  p2Sp.setAttributeNS(W_NS, 'w:after', '60');
+  p2Pr.appendChild(p2Sp);
+
+  const p2Jc = xmlDoc.createElementNS(W_NS, 'w:jc');
+  p2Jc.setAttributeNS(W_NS, 'w:val', 'left');
+  p2Pr.appendChild(p2Jc);
+  p2.appendChild(p2Pr);
+
+  p2.appendChild(makeRun(leftName, leftPos > 0));
+  if (rightName) p2.appendChild(makeRun(rightName, true));
+
+  return [p1, p2];
+}
+
+function alignTemplateSignatureNameParagraph(
+  xmlDoc: Document,
+  p: Element,
+  leftText: string,
+  rightText: string | null,
+  baseOffsetDxa = 0
+): void {
+  const pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0];
+  if (!pPr) return;
+  const oldTabs = pPr.getElementsByTagNameNS(W_NS, 'tabs')[0];
+  if (oldTabs) pPr.removeChild(oldTabs);
+
+  const dotCenter = getDotCenterOffsetDxa();
+  const leftPos = computeLeftTabForCenter(leftText, baseOffsetDxa + dotCenter, baseOffsetDxa > 0 ? 1440 : 0);
+  const leftEnd = leftPos + measureTextDxa(leftText);
+  const rightPos = rightText
+    ? computeLeftTabForCenter(rightText, RIGHT_COL_DXA + dotCenter, leftEnd + 240)
+    : RIGHT_COL_DXA + dotCenter;
+
+  const newTabs = xmlDoc.createElementNS(W_NS, 'w:tabs');
+  if (leftPos > 0) {
+    const t1 = xmlDoc.createElementNS(W_NS, 'w:tab');
+    t1.setAttributeNS(W_NS, 'w:val', 'left');
+    t1.setAttributeNS(W_NS, 'w:pos', String(leftPos));
+    newTabs.appendChild(t1);
+  }
+
+  if (rightText) {
+    const t2 = xmlDoc.createElementNS(W_NS, 'w:tab');
+    t2.setAttributeNS(W_NS, 'w:val', 'left');
+    t2.setAttributeNS(W_NS, 'w:pos', String(rightPos));
+    newTabs.appendChild(t2);
+  }
+  if (newTabs.childNodes.length > 0) {
+    pPr.insertBefore(newTabs, pPr.firstChild);
+  }
+
+  // If leftPos === 0, remove leading <w:tab/> inside a run (NOT <w:tabs><w:tab/> in pPr!)
+  if (leftPos === 0) {
+    const runTabs = Array.from(p.getElementsByTagNameNS(W_NS, 'tab')).filter(
+      (el) => el.parentNode && (el.parentNode as Element).localName === 'r'
+    );
+    if (runTabs[0]) runTabs[0].parentNode?.removeChild(runTabs[0]);
+  }
+}
+
+function injectOfficersIntoArrestXml(
+  xmlString: string,
+  officers: ArrestOfficer[],
+  suspectName: string,
+  interpreterName: string,
+  supervisorName: string
+): string {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
+  const body = xmlDoc.getElementsByTagNameNS(W_NS, 'body')[0];
+  if (!body) return xmlString;
+
+  const list =
+    officers.length > 0
+      ? officers
+      : [
+          { id: 'def1', name: '', role: 'ผู้จับกุม' },
+          { id: 'def2', name: '', role: 'ผู้จับกุม/ผู้บันทึก' },
+        ];
+
+  const allParas = Array.from(xmlDoc.getElementsByTagNameNS(W_NS, 'p'));
+  let inPage4 = false;
+  for (const p of allParas) {
+    if (p.parentNode !== body) continue;
+    const text = (p.textContent ?? '').trim();
+    if (text.includes('หลักฐานประกอบบันทึกการตรวจค้น-จับกุม')) inPage4 = true;
+    if (text.includes('/บัญชี')) inPage4 = false;
+
+    if (inPage4 && text === '({{ชื่อผู้ต้องหา}})') {
+      alignTemplateSignatureNameParagraph(
+        xmlDoc,
+        p,
+        `(${suspectName || '                        '})`,
+        null,
+        3200
+      );
+    } else if (inPage4 && text === '({{ชื่อล่าม}})') {
+      alignTemplateSignatureNameParagraph(
+        xmlDoc,
+        p,
+        `(${interpreterName || '                        '})`,
+        null,
+        3200
+      );
+    } else if (text.includes('{{ชื่อผู้ต้องหา}}') && text.includes('{{ชื่อล่าม}}')) {
+      alignTemplateSignatureNameParagraph(
+        xmlDoc,
+        p,
+        `(${suspectName || '                        '})`,
+        `(${interpreterName || '                        '})`,
+        0
+      );
+    } else if (text.trim() === '({{ผู้ควบคุม}})') {
+      alignTemplateSignatureNameParagraph(
+        xmlDoc,
+        p,
+        `(${supervisorName || '                        '})`,
+        null,
+        inPage4 ? 3200 : 0
+      );
+    } else if (text.includes('ลงชื่อ') && text.includes('ผู้จับกุม') && !text.includes('ผู้ควบคุม')) {
+      let nextEl = p.nextElementSibling;
+      while (nextEl && nextEl.localName !== 'p') {
+        nextEl = nextEl.nextElementSibling;
+      }
+
+      for (let i = 0; i < list.length; i += 2) {
+        const left = list[i];
+        const right = list[i + 1];
+        const leftSig = `ลงชื่อ${SIG_DOTS}${(left.role || 'ผู้จับกุม').trim()}`;
+        const leftName = `(${left.name.trim() || '                        '})`;
+        const rightSig = right
+          ? `ลงชื่อ${SIG_DOTS}${(right.role || 'ผู้จับกุม').trim()}`
+          : null;
+        const rightName = right ? `(${right.name.trim() || '                        '})` : null;
+
+        const [p1, p2] = createTabSigPairParagraphs(xmlDoc, leftSig, rightSig, leftName, rightName);
+        body.insertBefore(p1, p);
+        body.insertBefore(p2, p);
+      }
+
+      body.removeChild(p);
+      if (nextEl && (nextEl.textContent ?? '').includes('()')) {
+        body.removeChild(nextEl);
+      }
+    }
+  }
+
+  return new XMLSerializer().serializeToString(xmlDoc);
+}
+
+function injectOfficersIntoMapXml(
+  xmlString: string,
+  officers: ArrestOfficer[],
+  supervisorName: string
+): string {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
+  const tbl = xmlDoc.getElementsByTagNameNS(W_NS, 'tbl')[0];
+  if (!tbl) return xmlString;
+
+  const rows = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr'));
+  const sigRow = rows[2];
+  if (!sigRow) return xmlString;
+
+  const cells = Array.from(sigRow.getElementsByTagNameNS(W_NS, 'tc'));
+  if (cells.length < 3) return xmlString;
+
+  const clearCellKeepPr = (tc: Element) => {
+    const children = Array.from(tc.childNodes);
+    for (const ch of children) {
+      if (ch.nodeType === 1 && (ch as Element).localName !== 'tcPr') {
+        tc.removeChild(ch);
+      }
+    }
+  };
+
+  cells.forEach(clearCellKeepPr);
+
+  const list =
+    officers.length > 0
+      ? officers
+      : [
+          { id: 'm1', name: '', role: 'ผู้จับกุม' },
+          { id: 'm2', name: '', role: 'ผู้จับกุม/ผู้บันทึก' },
+        ];
+
+  // Distribute arresting officers evenly across Cell 0 & Cell 1 (and Cell 2 if >4 officers)
+  const useThreeCols = list.length > 4;
+  const bucketCount = useThreeCols ? 3 : 2;
+  list.forEach((off, idx) => {
+    const colIdx = idx % bucketCount;
+    const roleText = (off.role || 'ผู้จับกุม').trim();
+    const displayRole = roleText.startsWith('เจ้าหน้าที่') ? roleText : `เจ้าหน้าที่${roleText}`;
+    const nameText = off.name.trim() ? off.name.trim() : '                          ';
+    cells[colIdx].appendChild(
+      createStyledParagraph(
+        xmlDoc,
+        `(ลงชื่อ)........................................${displayRole}`,
+        '24',
+        'left',
+        '40',
+        '0'
+      )
+    );
+    cells[colIdx].appendChild(
+      createStyledParagraph(xmlDoc, `          (${nameText})`, '24', 'left', '0', '40')
+    );
+  });
+
+  // Put supervisor in Cell 2 (right column)
+  const supName = supervisorName.trim() ? supervisorName.trim() : '                          ';
+  cells[2].appendChild(
+    createStyledParagraph(
+      xmlDoc,
+      '(ลงชื่อ)........................................เจ้าหน้าที่ผู้ควบคุมการจับกุม',
+      '24',
+      'left',
+      '40',
+      '0'
+    )
+  );
+  cells[2].appendChild(
+    createStyledParagraph(xmlDoc, `          (${supName})`, '24', 'left', '0', '40')
+  );
+
+  return new XMLSerializer().serializeToString(xmlDoc);
+}
+
+export async function renderArrestDocxBlob(
+  templateBuffer: ArrayBuffer,
+  fields: CaseFields,
+  extraData: Record<string, string> = {},
+  photos?: EvidencePhotos,
+  officers: ArrestOfficer[] = []
+): Promise<Blob> {
+  const zip = new PizZip(templateBuffer);
+
+  // Replace dynamic arresting officer signature blocks & align signature tabs in document.xml
+  const docEntry = zip.file('word/document.xml');
+  if (docEntry) {
+    const updatedXml = injectOfficersIntoArrestXml(
+      docEntry.asText(),
+      officers,
+      (fields.ชื่อผู้ต้องหา || '').trim(),
+      (fields.ชื่อล่าม || '').trim(),
+      (fields.ผู้ควบคุม || '').trim()
+    );
+    zip.file('word/document.xml', updatedXml);
+  }
+
+  // Swap embedded evidence photos if user uploaded replacements
+  if (photos?.scalePhoto && zip.file('word/media/image2.jpeg')) {
+    const bytes = await dataUrlToJpegUint8Array(photos.scalePhoto);
+    zip.file('word/media/image2.jpeg', bytes);
+  }
+  if (photos?.xrayPhoto && zip.file('word/media/image3.jpeg')) {
+    const bytes = await dataUrlToJpegUint8Array(photos.xrayPhoto);
+    zip.file('word/media/image3.jpeg', bytes);
+  }
+  if (photos?.scenePhoto && zip.file('word/media/image4.jpeg')) {
+    const bytes = await dataUrlToJpegUint8Array(photos.scenePhoto);
+    zip.file('word/media/image4.jpeg', bytes);
+  }
+  if (photos?.custodyPhoto && zip.file('word/media/image5.jpeg')) {
+    const bytes = await dataUrlToJpegUint8Array(photos.custodyPhoto);
+    zip.file('word/media/image5.jpeg', bytes);
+  }
+  if (photos?.bagPhoto && zip.file('word/media/image6.jpeg')) {
+    const bytes = await dataUrlToJpegUint8Array(photos.bagPhoto);
+    zip.file('word/media/image6.jpeg', bytes);
+  }
+
+  const doc = new Docxtemplater(zip, {
+    delimiters: { start: '{{', end: '}}' },
+    paragraphLoop: true,
+    linebreaks: true,
+    nullGetter: () => '',
+  });
+
+  const cleanText = (v?: string) => (v ?? '').replace(/\s{2,}/g, ' ').trim();
+
+  const renderPayload: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extraData)) {
+    renderPayload[k.trim()] = cleanText(v);
+  }
+  for (const [k, v] of Object.entries(fields)) {
+    renderPayload[k.trim()] = cleanText(v);
+  }
+  renderPayload['ชื่อล่าม'] = cleanText(fields.ชื่อล่าม) || '                        ';
+
+  doc.render(renderPayload);
+
+  return doc.getZip().generate({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+}
+
+export async function renderMapDocxBlob(
+  mapTemplateBuffer: ArrayBuffer,
+  fields: CaseFields,
+  extraData: Record<string, string> = {},
+  officers: ArrestOfficer[] = []
+): Promise<Blob> {
+  const zip = new PizZip(mapTemplateBuffer);
+  const docEntry = zip.file('word/document.xml');
+  if (docEntry) {
+    const updatedXml = injectOfficersIntoMapXml(docEntry.asText(), officers, fields.ผู้ควบคุม);
+    zip.file('word/document.xml', updatedXml);
+  }
+
+  const doc = new Docxtemplater(zip, {
+    delimiters: { start: '{{', end: '}}' },
+    paragraphLoop: true,
+    linebreaks: true,
+    nullGetter: () => '',
+  });
+
+  const renderPayload: Record<string, string> = {
+    ของกลางประเภท: extraData['ของกลางประเภท'] || 'ช่อดอกกัญชา',
+  };
+  for (const [k, v] of Object.entries(extraData)) {
+    renderPayload[k.trim()] = v ?? '';
+  }
+  for (const [k, v] of Object.entries(fields)) {
+    renderPayload[k.trim()] = v ?? '';
+  }
+  renderPayload['ชื่อล่าม'] = fields.ชื่อล่าม?.trim()
+    ? fields.ชื่อล่าม.trim()
+    : '                        ';
+
+  doc.render(renderPayload);
+
+  return doc.getZip().generate({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+}
+
+export async function renderBailDocxBlob(
+  bailTemplateBuffer: ArrayBuffer,
+  fields: CaseFields,
+  bailInput?: BailInfo
+): Promise<Blob> {
+  const bail = bailInput ?? EMPTY_BAIL_INFO;
+  const zip = new PizZip(bailTemplateBuffer);
+  const doc = new Docxtemplater(zip, {
+    delimiters: { start: '{{', end: '}}' },
+    paragraphLoop: true,
+    linebreaks: true,
+    nullGetter: () => '',
+  });
+
+  const dateParts = parseThaiDateParts(fields.วันที่);
+  const gName = bail.sameAsSuspect ? fields.ชื่อผู้ต้องหา : bail.ชื่อผู้ประกัน;
+  const gAge = bail.sameAsSuspect ? fields.อายุ : bail.อายุผู้ประกัน;
+  const gNat = bail.sameAsSuspect ? fields.สัญชาติ : bail.สัญชาติผู้ประกัน;
+  const gPassCountry = bail.sameAsSuspect
+    ? fields.ประเทศหนังสือเดินทาง
+    : bail.ประเทศหนังสือเดินทางผู้ประกัน;
+  const gPassNo = bail.sameAsSuspect ? fields.เลขหนังสือเดินทาง : bail.เลขหนังสือเดินทางผู้ประกัน;
+
+  const cashFormatted = bail.จำนวนเงินประกัน.trim()
+    ? formatBahtAmount(bail.จำนวนเงินประกัน)
+    : '               ';
+  const cashWords = bail.จำนวนเงินประกัน.trim()
+    ? numberToThaiBahtText(bail.จำนวนเงินประกัน)
+    : '                    ';
+
+  const fineFormatted = bail.จำนวนเงินค่าปรับ.trim()
+    ? formatBahtAmount(bail.จำนวนเงินค่าปรับ)
+    : '               ';
+  const fineWords = bail.จำนวนเงินค่าปรับ.trim()
+    ? numberToThaiBahtText(bail.จำนวนเงินค่าปรับ)
+    : '                    ';
+
+  const renderPayload: Record<string, string> = {
+    วันประกัน: dateParts.day || '    ',
+    เดือนประกัน: dateParts.month || '        ',
+    ปีประกัน: dateParts.year || '    ',
+    ชื่อผู้ประกัน: gName || '',
+    อายุผู้ประกัน: gAge || '',
+    สัญชาติผู้ประกัน: gNat || '',
+    อาชีพผู้ประกัน: bail.อาชีพผู้ประกัน || '',
+    ที่อยู่ผู้ประกัน: bail.ที่อยู่ผู้ประกัน || '',
+    โทรศัพท์ผู้ประกัน: bail.โทรศัพท์ผู้ประกัน || '',
+    ประเทศหนังสือเดินทางผู้ประกัน: gPassCountry || '',
+    เลขหนังสือเดินทางผู้ประกัน: gPassNo || '',
+    ชื่อผู้ต้องหา: fields.ชื่อผู้ต้องหา || '',
+    ข้อหา: bail.ข้อหา || EMPTY_BAIL_INFO.ข้อหา,
+    จำนวนเงินค่าปรับ: fineFormatted,
+    จำนวนเงินค่าปรับตัวอักษร: fineWords,
+    จำนวนเงินประกัน: cashFormatted,
+    จำนวนเงินประกันตัวอักษร: cashWords,
+    ชื่อล่าม: (bail.ชื่อล่าม || fields.ชื่อล่าม || '').trim()
+      ? (bail.ชื่อล่าม || fields.ชื่อล่าม).trim()
+      : '                        ',
+    พยาน1: bail.พยาน1.trim() ? bail.พยาน1.trim() : '                        ',
+    พยาน2: bail.พยาน2.trim() ? bail.พยาน2.trim() : '                        ',
+    วันนัดส่งตัว: bail.วันนัดส่งตัว || '',
+    เวลานัดส่งตัว: bail.เวลานัดส่งตัว || '',
+    สถานที่ส่งตัว: bail.สถานที่ส่งตัว || 'สำนักงานศุลกากรท่าอากาศยานดอนเมือง',
+    ผู้ควบคุม: fields.ผู้ควบคุม || '',
+    ตำแหน่งผู้ให้ประกัน: bail.ตำแหน่งผู้ให้ประกัน || 'นักวิชาการศุลกากรชำนาญการ',
+  };
+
+  doc.render(renderPayload);
+
+  return doc.getZip().generate({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+}
+
+export async function downloadSingleBailDocx(
+  bailTemplateBuffer: ArrayBuffer,
+  fields: CaseFields,
+  bail?: BailInfo,
+  customName?: string
+): Promise<string> {
+  const blob = await renderBailDocxBlob(bailTemplateBuffer, fields, bail);
+  const suspect = sanitizeFilename(fields.ชื่อผู้ต้องหา || 'ไม่ระบุชื่อ');
+  const filename = customName || `คำร้องและสัญญาประกัน_${suspect}.docx`;
+  saveAs(blob, filename);
+  return filename;
+}
+
+export function sanitizeFilename(name: string): string {
+  return name.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
+}
+
+export async function downloadSingleArrestDocx(
+  templateBuffer: ArrayBuffer,
+  fields: CaseFields,
+  extraData: Record<string, string> = {},
+  photos?: EvidencePhotos,
+  officers: ArrestOfficer[] = [],
+  customName?: string
+): Promise<string> {
+  const blob = await renderArrestDocxBlob(templateBuffer, fields, extraData, photos, officers);
+  const suspect = sanitizeFilename(fields.ชื่อผู้ต้องหา || 'ไม่ระบุชื่อ');
+  const filename = customName || `บันทึกตรวจค้นจับกุม_${suspect}.docx`;
+  saveAs(blob, filename);
+  return filename;
+}
+
+export async function downloadSingleMapDocx(
+  mapTemplateBuffer: ArrayBuffer,
+  fields: CaseFields,
+  extraData: Record<string, string> = {},
+  officers: ArrestOfficer[] = [],
+  customName?: string
+): Promise<string> {
+  const blob = await renderMapDocxBlob(mapTemplateBuffer, fields, extraData, officers);
+  const suspect = sanitizeFilename(fields.ชื่อผู้ต้องหา || 'ไม่ระบุชื่อ');
+  const filename = customName || `แผนผังจุดเกิดเหตุ_${suspect}.docx`;
+  saveAs(blob, filename);
+  return filename;
+}
+
+export async function downloadBatchArrestZip(
+  templateBuffer: ArrayBuffer,
+  items: { fields: CaseFields; extraData?: Record<string, string>; officers?: ArrestOfficer[] }[]
+): Promise<void> {
+  const bundle = new PizZip();
+  const usedNames = new Set<string>();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const blob = await renderArrestDocxBlob(
+      templateBuffer,
+      item.fields,
+      item.extraData ?? {},
+      undefined,
+      item.officers ?? []
+    );
+    const arrBuf = await blob.arrayBuffer();
+    const suspect = sanitizeFilename(item.fields.ชื่อผู้ต้องหา || `รายการ_${i + 1}`);
+    const caseNo = sanitizeFilename(item.extraData?.['เลขแฟ้มคดี'] || '');
+    const baseName = caseNo ? `${caseNo}_${suspect}` : `บันทึกตรวจค้นจับกุม_${suspect}`;
+    let fileName = `${baseName}.docx`;
+    let n = 1;
+    while (usedNames.has(fileName)) {
+      n++;
+      fileName = `${baseName}_${n}.docx`;
+    }
+    usedNames.add(fileName);
+    bundle.file(fileName, arrBuf);
+  }
+
+  const zipBlob = bundle.generate({ type: 'blob' });
+  const stamp = new Date().toISOString().slice(0, 10);
+  saveAs(zipBlob, `บันทึกตรวจค้นจับกุม_ชุดเอกสาร_${stamp}.zip`);
+}
