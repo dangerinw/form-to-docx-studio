@@ -11,9 +11,9 @@ import {
 import { formatBahtAmount, numberToThaiBahtText, parseThaiDateParts } from './thaiBaht';
 
 const BASE_URL = import.meta.env.BASE_URL;
-const DEFAULT_ARREST_TEMPLATE_URL = `templates/arrest-template.docx`;
-const DEFAULT_MAP_TEMPLATE_URL = `templates/map-template.docx`;
-const DEFAULT_BAIL_TEMPLATE_URL = `templates/bail-template.docx`;
+const DEFAULT_ARREST_TEMPLATE_URL = `${BASE_URL}templates/arrest-template.docx`;
+const DEFAULT_MAP_TEMPLATE_URL = `${BASE_URL}templates/map-template.docx`;
+const DEFAULT_BAIL_TEMPLATE_URL = `${BASE_URL}templates/bail-template.docx`;
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
