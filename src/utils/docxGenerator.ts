@@ -11,9 +11,9 @@ import {
 import { formatBahtAmount, numberToThaiBahtText, parseThaiDateParts } from './thaiBaht';
 
 const BASE_URL = import.meta.env.BASE_URL;
-const DEFAULT_ARREST_TEMPLATE_URL = `${BASE_URL}templates/arrest-template.docx`;
-const DEFAULT_MAP_TEMPLATE_URL = `${BASE_URL}templates/map-template.docx`;
-const DEFAULT_BAIL_TEMPLATE_URL = `${BASE_URL}templates/bail-template.docx`;
+const DEFAULT_ARREST_TEMPLATE_URL = `templates/arrest-template.docx`;
+const DEFAULT_MAP_TEMPLATE_URL = `templates/map-template.docx`;
+const DEFAULT_BAIL_TEMPLATE_URL = `templates/bail-template.docx`;
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
@@ -109,7 +109,8 @@ function createStyledParagraph(
   fontSizeHalfPt = '32',
   align: 'center' | 'left' = 'center',
   spacingBefore = '80',
-  spacingAfter = '20'
+  spacingAfter = '20',
+  indentLeftDxa = 0
 ): Element {
   const p = xmlDoc.createElementNS(W_NS, 'w:p');
   const pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
@@ -117,6 +118,12 @@ function createStyledParagraph(
   const jc = xmlDoc.createElementNS(W_NS, 'w:jc');
   jc.setAttributeNS(W_NS, 'w:val', align);
   pPr.appendChild(jc);
+
+  if (indentLeftDxa > 0) {
+    const ind = xmlDoc.createElementNS(W_NS, 'w:ind');
+    ind.setAttributeNS(W_NS, 'w:left', String(indentLeftDxa));
+    pPr.appendChild(ind);
+  }
 
   const spacing = xmlDoc.createElementNS(W_NS, 'w:spacing');
   spacing.setAttributeNS(W_NS, 'w:before', spacingBefore);
@@ -140,6 +147,7 @@ function createStyledParagraph(
   const szCs = xmlDoc.createElementNS(W_NS, 'w:szCs');
   szCs.setAttributeNS(W_NS, 'w:val', fontSizeHalfPt);
   rPr.appendChild(szCs);
+  rPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:cs'));
 
   const t = xmlDoc.createElementNS(W_NS, 'w:t');
   t.setAttributeNS(XML_NS, 'xml:space', 'preserve');
@@ -461,42 +469,60 @@ function injectOfficersIntoMapXml(
         ];
 
   // Distribute arresting officers across Cell 0 & Cell 1 only (Cell 2 is vMerge'd with Row 0)
+  // Match Row 0 font size (16pt / sz="32") and horizontal alignment across both columns
+  const MAP_SIG_DOTS = '......................';
+  const mapDotCenter = measureTextDxa('(ลงชื่อ)') + Math.round(measureTextDxa(MAP_SIG_DOTS) / 2);
+  const getColBaseIndent = (colIdx: number) => (colIdx === 0 ? 260 : 0);
   const bucketCount = 2;
   list.forEach((off, idx) => {
     const colIdx = idx % bucketCount;
+    const baseIndent = getColBaseIndent(colIdx);
     const roleText = (off.role || 'ผู้จับกุม').trim();
     const displayRole = roleText.startsWith('เจ้าหน้าที่') ? roleText : `เจ้าหน้าที่${roleText}`;
     const nameText = off.name.trim() ? off.name.trim() : '                          ';
+    const fullName = `(${nameText})`;
+    const nameIndent = Math.max(
+      baseIndent,
+      baseIndent + mapDotCenter - Math.round(measureTextDxa(fullName) / 2)
+    );
     cells[colIdx].appendChild(
       createStyledParagraph(
         xmlDoc,
-        `(ลงชื่อ)................................${displayRole}`,
-        '24',
+        `(ลงชื่อ)${MAP_SIG_DOTS}${displayRole}`,
+        '32',
         'left',
         '40',
-        '0'
+        '0',
+        baseIndent
       )
     );
     cells[colIdx].appendChild(
-      createStyledParagraph(xmlDoc, `          (${nameText})`, '24', 'left', '0', '40')
+      createStyledParagraph(xmlDoc, fullName, '32', 'left', '0', '40', nameIndent)
     );
   });
 
   // Put supervisor visibly in Cell 0 or Cell 1 (whichever balances rows; Cell 2 is vertically merged!)
   const supColIdx = list.length % 2 === 1 ? 1 : 0;
+  const supBaseIndent = getColBaseIndent(supColIdx);
   const supName = supervisorName.trim() ? supervisorName.trim() : '                          ';
+  const supFullName = `(${supName})`;
+  const supIndent = Math.max(
+    supBaseIndent,
+    supBaseIndent + mapDotCenter - Math.round(measureTextDxa(supFullName) / 2)
+  );
   cells[supColIdx].appendChild(
     createStyledParagraph(
       xmlDoc,
-      '(ลงชื่อ)................................เจ้าหน้าที่ผู้ควบคุมการจับกุม',
-      '24',
+      `(ลงชื่อ)${MAP_SIG_DOTS}เจ้าหน้าที่ผู้ควบคุมการจับกุม`,
+      '32',
       'left',
       '40',
-      '0'
+      '0',
+      supBaseIndent
     )
   );
   cells[supColIdx].appendChild(
-    createStyledParagraph(xmlDoc, `          (${supName})`, '24', 'left', '0', '40')
+    createStyledParagraph(xmlDoc, supFullName, '32', 'left', '0', '40', supIndent)
   );
 
   return new XMLSerializer().serializeToString(xmlDoc);
