@@ -645,6 +645,215 @@ export async function renderMapDocxBlob(
   });
 }
 
+function setUniformBailRunStyle(rPr: Element | null, xmlDoc: Document): Element {
+  const nextRPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+  const rFonts = xmlDoc.createElementNS(W_NS, 'w:rFonts');
+  rFonts.setAttributeNS(W_NS, 'w:ascii', 'TH SarabunPSK');
+  rFonts.setAttributeNS(W_NS, 'w:eastAsia', 'TH SarabunPSK');
+  rFonts.setAttributeNS(W_NS, 'w:hAnsi', 'TH SarabunPSK');
+  rFonts.setAttributeNS(W_NS, 'w:cs', 'TH SarabunPSK');
+  nextRPr.appendChild(rFonts);
+
+  const color = xmlDoc.createElementNS(W_NS, 'w:color');
+  color.setAttributeNS(W_NS, 'w:val', '000000');
+  nextRPr.appendChild(color);
+
+  const sz = xmlDoc.createElementNS(W_NS, 'w:sz');
+  sz.setAttributeNS(W_NS, 'w:val', '28');
+  nextRPr.appendChild(sz);
+
+  const szCs = xmlDoc.createElementNS(W_NS, 'w:szCs');
+  szCs.setAttributeNS(W_NS, 'w:val', '28');
+  nextRPr.appendChild(szCs);
+  nextRPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:cs'));
+
+  if (rPr && rPr.parentNode) {
+    rPr.parentNode.replaceChild(nextRPr, rPr);
+  }
+  return nextRPr;
+}
+
+function normalizeBailSignatureLineRuns(sigPara: Element): void {
+  const runs = Array.from(sigPara.childNodes).filter(
+    (n): n is Element => n.nodeType === 1 && (n as Element).localName === 'r'
+  );
+  let seenTab = false;
+  for (const r of runs) {
+    const hasTab = r.getElementsByTagNameNS(W_NS, 'tab').length > 0;
+    const text = (r.textContent || '').trim();
+    if (hasTab) {
+      // Collapse duplicate dotted tabs so a single tab spans uniformly to the right tab stop
+      if (seenTab) {
+        r.parentNode?.removeChild(r);
+      } else {
+        seenTab = true;
+      }
+      continue;
+    }
+    // Remove space-only filler runs (e.g. dotted spaces before tab)
+    if (!text) {
+      r.parentNode?.removeChild(r);
+    }
+  }
+}
+
+function normalizeBailCenteredLine(
+  xmlDoc: Document,
+  p: Element,
+  leftDxa: number,
+  rightDxa: number
+): Element[] {
+  const extractedAnchors: Element[] = [];
+
+  // Pull out floating page-number anchors (e.g., หน้า 2/3, หน้า 3/3) so they cannot overlap text
+  const topRuns = Array.from(p.childNodes).filter(
+    (n): n is Element => n.nodeType === 1 && (n as Element).localName === 'r'
+  );
+  for (const r of topRuns) {
+    const hasDrawing =
+      r.getElementsByTagNameNS('*', 'AlternateContent').length > 0 ||
+      r.getElementsByTagNameNS(W_NS, 'drawing').length > 0 ||
+      r.getElementsByTagNameNS(W_NS, 'pict').length > 0;
+    if (hasDrawing) {
+      p.removeChild(r);
+      extractedAnchors.push(r);
+    }
+  }
+
+  // Normalize all <w:r> elements (including inside <w:sdtContent>) and strip leading/trailing padding spaces
+  const allRuns = Array.from(p.getElementsByTagNameNS(W_NS, 'r'));
+  for (const r of allRuns) {
+    const existingRPr =
+      Array.from(r.childNodes).find(
+        (n): n is Element => n.nodeType === 1 && (n as Element).localName === 'rPr'
+      ) || null;
+    const nextRPr = setUniformBailRunStyle(existingRPr, xmlDoc);
+    if (!existingRPr) {
+      r.insertBefore(nextRPr, r.firstChild);
+    }
+
+    const ts = Array.from(r.getElementsByTagNameNS(W_NS, 't'));
+    for (const t of ts) {
+      if (t.textContent !== null) {
+        t.textContent = t.textContent.replace(/^\s+|\s+$/g, (m) => (m.length > 0 ? '' : ''));
+      }
+    }
+    const textAfter = (r.textContent || '').trim();
+    if (!textAfter && r.getElementsByTagNameNS(W_NS, 'tab').length === 0) {
+      r.parentNode?.removeChild(r);
+    }
+  }
+
+  let pPr = Array.from(p.childNodes).find(
+    (n): n is Element => n.nodeType === 1 && (n as Element).localName === 'pPr'
+  );
+  if (!pPr) {
+    pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+    p.insertBefore(pPr, p.firstChild);
+  }
+
+  for (const tag of ['tabs', 'ind', 'jc', 'spacing']) {
+    const oldEl = Array.from(pPr.childNodes).find(
+      (n): n is Element => n.nodeType === 1 && (n as Element).localName === tag
+    );
+    if (oldEl) pPr.removeChild(oldEl);
+  }
+
+  const sp = xmlDoc.createElementNS(W_NS, 'w:spacing');
+  sp.setAttributeNS(W_NS, 'w:before', '0');
+  sp.setAttributeNS(W_NS, 'w:after', '0');
+  sp.setAttributeNS(W_NS, 'w:line', '320');
+  sp.setAttributeNS(W_NS, 'w:lineRule', 'auto');
+  pPr.appendChild(sp);
+
+  const ind = xmlDoc.createElementNS(W_NS, 'w:ind');
+  ind.setAttributeNS(W_NS, 'w:left', String(Math.max(0, leftDxa)));
+  ind.setAttributeNS(W_NS, 'w:right', String(Math.max(0, rightDxa)));
+  ind.setAttributeNS(W_NS, 'w:firstLine', '0');
+  pPr.appendChild(ind);
+
+  const jc = xmlDoc.createElementNS(W_NS, 'w:jc');
+  jc.setAttributeNS(W_NS, 'w:val', 'center');
+  pPr.appendChild(jc);
+
+  return extractedAnchors;
+}
+
+function injectBailSignatureAlignmentXml(xmlString: string): string {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlString, 'text/xml');
+  const body = xmlDoc.getElementsByTagNameNS(W_NS, 'body')[0];
+  if (!body) return xmlString;
+
+  // Read page printable width from sectPr (default A4: 11906 - 1701 - 1134 = 9071 dxa)
+  const sectPr = body.getElementsByTagNameNS(W_NS, 'sectPr')[0];
+  const pgSz = sectPr?.getElementsByTagNameNS(W_NS, 'pgSz')[0];
+  const pgMar = sectPr?.getElementsByTagNameNS(W_NS, 'pgMar')[0];
+  const pageW = Number(pgSz?.getAttributeNS(W_NS, 'w') || pgSz?.getAttribute('w:w') || '11906');
+  const marL = Number(pgMar?.getAttributeNS(W_NS, 'left') || pgMar?.getAttribute('w:left') || '1701');
+  const marR = Number(pgMar?.getAttributeNS(W_NS, 'right') || pgMar?.getAttribute('w:right') || '1134');
+  const contentW = Math.max(4000, pageW - marL - marR);
+  const labelWidth14Dxa = 440; // width of "ลงชื่อ" at 14pt TH SarabunPSK / Sarabun
+
+  const paragraphs = Array.from(body.childNodes).filter(
+    (n): n is Element => n.nodeType === 1 && (n as Element).localName === 'p'
+  );
+
+  for (let i = 0; i < paragraphs.length - 1; i++) {
+    const p = paragraphs[i];
+    const text = (p.textContent || '').trim();
+    if (!text.startsWith('ลงชื่อ')) continue;
+
+    const pPr = Array.from(p.childNodes).find(
+      (n): n is Element => n.nodeType === 1 && (n as Element).localName === 'pPr'
+    );
+    const tabEl = pPr?.getElementsByTagNameNS(W_NS, 'tab')[0];
+    const indEl = pPr?.getElementsByTagNameNS(W_NS, 'ind')[0];
+    const firstLineDxa = Number(
+      indEl?.getAttributeNS(W_NS, 'firstLine') || indEl?.getAttribute('w:firstLine') || '4536'
+    );
+    const tabPosDxa = Number(
+      tabEl?.getAttributeNS(W_NS, 'pos') || tabEl?.getAttribute('w:pos') || '6946'
+    );
+
+    normalizeBailSignatureLineRuns(p);
+
+    const dotCenterDxa = Math.round((firstLineDxa + labelWidth14Dxa + tabPosDxa) / 2);
+    const boxRightDxa = 300;
+    const boxLeftDxa = Math.max(0, 2 * dotCenterDxa - (contentW - boxRightDxa));
+
+    const namePara = paragraphs[i + 1];
+    const detachedAnchors: Element[] = [];
+    detachedAnchors.push(...normalizeBailCenteredLine(xmlDoc, namePara, boxLeftDxa, boxRightDxa));
+
+    let anchorAfter: Element = namePara;
+    const nextPara = paragraphs[i + 2];
+    if (nextPara && (nextPara.textContent || '').includes('{{ตำแหน่งผู้ให้ประกัน}}')) {
+      detachedAnchors.push(...normalizeBailCenteredLine(xmlDoc, nextPara, boxLeftDxa, boxRightDxa));
+      anchorAfter = nextPara;
+    }
+
+    if (detachedAnchors.length > 0) {
+      const holder = xmlDoc.createElementNS(W_NS, 'w:p');
+      const hPPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+      const hSp = xmlDoc.createElementNS(W_NS, 'w:spacing');
+      hSp.setAttributeNS(W_NS, 'w:before', '40');
+      hSp.setAttributeNS(W_NS, 'w:after', '0');
+      hSp.setAttributeNS(W_NS, 'w:line', '200');
+      hSp.setAttributeNS(W_NS, 'w:lineRule', 'exact');
+      hPPr.appendChild(hSp);
+      holder.appendChild(hPPr);
+      for (const anchorRun of detachedAnchors) {
+        holder.appendChild(anchorRun);
+      }
+      body.insertBefore(holder, anchorAfter.nextSibling);
+    }
+  }
+
+  const serializer = new XMLSerializer();
+  return serializer.serializeToString(xmlDoc);
+}
+
 export async function renderBailDocxBlob(
   bailTemplateBuffer: ArrayBuffer,
   fields: CaseFields,
@@ -652,6 +861,10 @@ export async function renderBailDocxBlob(
 ): Promise<Blob> {
   const bail = bailInput ?? EMPTY_BAIL_INFO;
   const zip = new PizZip(bailTemplateBuffer);
+  const bailDocEntry = zip.file('word/document.xml');
+  if (bailDocEntry) {
+    zip.file('word/document.xml', injectBailSignatureAlignmentXml(bailDocEntry.asText()));
+  }
   const doc = new Docxtemplater(zip, {
     delimiters: { start: '{{', end: '}}' },
     paragraphLoop: true,
