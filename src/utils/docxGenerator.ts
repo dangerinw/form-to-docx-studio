@@ -10,9 +10,10 @@ import {
 } from '../types/case';
 import { formatBahtAmount, numberToThaiBahtText, parseThaiDateParts } from './thaiBaht';
 
-const DEFAULT_ARREST_TEMPLATE_URL = '/templates/arrest-template.docx';
-const DEFAULT_MAP_TEMPLATE_URL = '/templates/map-template.docx';
-const DEFAULT_BAIL_TEMPLATE_URL = '/templates/bail-template.docx';
+const BASE_URL = import.meta.env.BASE_URL;
+const DEFAULT_ARREST_TEMPLATE_URL = `${BASE_URL}templates/arrest-template.docx`;
+const DEFAULT_MAP_TEMPLATE_URL = `${BASE_URL}templates/map-template.docx`;
+const DEFAULT_BAIL_TEMPLATE_URL = `${BASE_URL}templates/bail-template.docx`;
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
@@ -459,9 +460,8 @@ function injectOfficersIntoMapXml(
           { id: 'm2', name: '', role: 'ผู้จับกุม/ผู้บันทึก' },
         ];
 
-  // Distribute arresting officers evenly across Cell 0 & Cell 1 (and Cell 2 if >4 officers)
-  const useThreeCols = list.length > 4;
-  const bucketCount = useThreeCols ? 3 : 2;
+  // Distribute arresting officers across Cell 0 & Cell 1 only (Cell 2 is vMerge'd with Row 0)
+  const bucketCount = 2;
   list.forEach((off, idx) => {
     const colIdx = idx % bucketCount;
     const roleText = (off.role || 'ผู้จับกุม').trim();
@@ -470,7 +470,7 @@ function injectOfficersIntoMapXml(
     cells[colIdx].appendChild(
       createStyledParagraph(
         xmlDoc,
-        `(ลงชื่อ)........................................${displayRole}`,
+        `(ลงชื่อ)................................${displayRole}`,
         '24',
         'left',
         '40',
@@ -482,19 +482,20 @@ function injectOfficersIntoMapXml(
     );
   });
 
-  // Put supervisor in Cell 2 (right column)
+  // Put supervisor visibly in Cell 0 or Cell 1 (whichever balances rows; Cell 2 is vertically merged!)
+  const supColIdx = list.length % 2 === 1 ? 1 : 0;
   const supName = supervisorName.trim() ? supervisorName.trim() : '                          ';
-  cells[2].appendChild(
+  cells[supColIdx].appendChild(
     createStyledParagraph(
       xmlDoc,
-      '(ลงชื่อ)........................................เจ้าหน้าที่ผู้ควบคุมการจับกุม',
+      '(ลงชื่อ)................................เจ้าหน้าที่ผู้ควบคุมการจับกุม',
       '24',
       'left',
       '40',
       '0'
     )
   );
-  cells[2].appendChild(
+  cells[supColIdx].appendChild(
     createStyledParagraph(xmlDoc, `          (${supName})`, '24', 'left', '0', '40')
   );
 

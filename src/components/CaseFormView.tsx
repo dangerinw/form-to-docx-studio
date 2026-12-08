@@ -337,10 +337,10 @@ export const CaseFormView: React.FC<CaseFormViewProps> = ({
               />
             </label>
             <label className="field">
-              <span>ประเทศปลายทาง {'{{ประเทศปลายทาง}}'}</span>
+              <span>ปลายทาง {'{{ประเทศปลายทาง}}'}</span>
               <input
                 type="text"
-                placeholder="เช่น อินเดีย"
+                placeholder="เช่น ประเทศอินเดีย"
                 value={fields.ประเทศปลายทาง}
                 onChange={(e) => onFieldChange('ประเทศปลายทาง', e.target.value)}
               />
