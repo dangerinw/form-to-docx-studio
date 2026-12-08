@@ -489,21 +489,51 @@ function injectOfficersIntoMapXml(
   const MAP_SIG_DOTS = '................................';
   const mapDotCenter = measureTextDxa('(ลงชื่อ)') + Math.round(measureTextDxa(MAP_SIG_DOTS) / 2);
 
-  const appendMapSigBlock = (cell: Element, roleLabel: string, rawName: string) => {
+  // Trim Row 1 spacer height slightly so Row 0 -> Row 2 matches inter-officer spacing naturally
+  const spacerRow = rows[1];
+  if (spacerRow) {
+    const spacerPs = Array.from(spacerRow.getElementsByTagNameNS(W_NS, 'p'));
+    for (const spP of spacerPs) {
+      const spPr = spP.getElementsByTagNameNS(W_NS, 'pPr')[0];
+      if (!spPr) continue;
+      const oldSp = spPr.getElementsByTagNameNS(W_NS, 'spacing')[0];
+      if (oldSp) {
+        oldSp.setAttributeNS(W_NS, 'w:before', '0');
+        oldSp.setAttributeNS(W_NS, 'w:after', '0');
+        oldSp.setAttributeNS(W_NS, 'w:line', '220');
+        oldSp.setAttributeNS(W_NS, 'w:lineRule', 'exact');
+      }
+    }
+  }
+
+  const appendMapSigBlock = (
+    cell: Element,
+    roleLabel: string,
+    rawName: string,
+    blockBeforeDxa: string
+  ) => {
     const nameText = rawName.trim() ? rawName.trim() : '                          ';
     const fullName = `(${nameText})`;
     const nameIndent = Math.max(0, mapDotCenter - Math.round(measureTextDxa(fullName) / 2));
     cell.appendChild(
-      createStyledParagraph(xmlDoc, `(ลงชื่อ)${MAP_SIG_DOTS}${roleLabel}`, '32', 'left', '40', '0', 0)
+      createStyledParagraph(
+        xmlDoc,
+        `(ลงชื่อ)${MAP_SIG_DOTS}${roleLabel}`,
+        '32',
+        'left',
+        blockBeforeDxa,
+        '0',
+        0
+      )
     );
     cell.appendChild(
-      createStyledParagraph(xmlDoc, fullName, '32', 'left', '0', '40', nameIndent)
+      createStyledParagraph(xmlDoc, fullName, '32', 'left', '0', '0', nameIndent)
     );
   };
 
   // Row 0: Suspect (Col 0) & Interpreter (Col 1) with the exact same geometry as Row 2
-  appendMapSigBlock(topCells[0], 'ผู้ต้องหา', suspectName);
-  appendMapSigBlock(topCells[1], 'ล่าม', interpreterName);
+  appendMapSigBlock(topCells[0], 'ผู้ต้องหา', suspectName, '0');
+  appendMapSigBlock(topCells[1], 'ล่าม', interpreterName, '0');
 
   const list =
     officers.length > 0
@@ -513,17 +543,29 @@ function injectOfficersIntoMapXml(
           { id: 'm2', name: '', role: 'ผู้จับกุม/ผู้บันทึก' },
         ];
 
+  const supColIdx = list.length % 2 === 1 ? 1 : 0;
+  const colBlockCounts = [0, 0];
+  list.forEach((_, idx) => {
+    colBlockCounts[idx % 2]++;
+  });
+  colBlockCounts[supColIdx]++;
+  const maxPerCol = Math.max(colBlockCounts[0], colBlockCounts[1]);
+  const interBlockBefore = maxPerCol <= 3 ? '240' : maxPerCol === 4 ? '140' : '60';
+
   // Row 2: Distribute arresting officers across Cell 0 & Cell 1 only (Cell 2 is vMerge'd with Row 0)
+  const placedCounts = [0, 0];
   list.forEach((off, idx) => {
     const colIdx = idx % 2;
     const roleText = (off.role || 'ผู้จับกุม').trim();
     const displayRole = roleText.startsWith('เจ้าหน้าที่') ? roleText : `เจ้าหน้าที่${roleText}`;
-    appendMapSigBlock(cells[colIdx], displayRole, off.name);
+    const beforeDxa = placedCounts[colIdx] === 0 ? '0' : interBlockBefore;
+    appendMapSigBlock(cells[colIdx], displayRole, off.name, beforeDxa);
+    placedCounts[colIdx]++;
   });
 
   // Put supervisor visibly in Cell 0 or Cell 1 (whichever balances rows)
-  const supColIdx = list.length % 2 === 1 ? 1 : 0;
-  appendMapSigBlock(cells[supColIdx], 'เจ้าหน้าที่ผู้ควบคุมการจับกุม', supervisorName);
+  const supBeforeDxa = placedCounts[supColIdx] === 0 ? '0' : interBlockBefore;
+  appendMapSigBlock(cells[supColIdx], 'เจ้าหน้าที่ผู้ควบคุมการจับกุม', supervisorName, supBeforeDxa);
 
   return new XMLSerializer().serializeToString(xmlDoc);
 }
