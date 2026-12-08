@@ -570,6 +570,70 @@ function injectOfficersIntoMapXml(
   return new XMLSerializer().serializeToString(xmlDoc);
 }
 
+const DRAWING_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+function clearDrawingRotationForMedia(zip: PizZip, mediaTarget: string): void {
+  const relsEntry = zip.file('word/_rels/document.xml.rels');
+  const docEntry = zip.file('word/document.xml');
+  if (!relsEntry || !docEntry) return;
+
+  const parser = new DOMParser();
+  const relsDoc = parser.parseFromString(relsEntry.asText(), 'text/xml');
+  const relIds = new Set<string>();
+  for (const rel of Array.from(relsDoc.getElementsByTagName('Relationship'))) {
+    const target = rel.getAttribute('Target') || '';
+    const id = rel.getAttribute('Id') || '';
+    if (id && (target === mediaTarget || target.endsWith('/' + mediaTarget))) {
+      relIds.add(id);
+    }
+  }
+  if (relIds.size === 0) return;
+
+  const xmlDoc = parser.parseFromString(docEntry.asText(), 'text/xml');
+  let changed = false;
+
+  for (const drawing of Array.from(xmlDoc.getElementsByTagNameNS(W_NS, 'drawing'))) {
+    const blips = Array.from(drawing.getElementsByTagNameNS(DRAWING_NS, 'blip'));
+    const matchesTarget = blips.some((b) => {
+      const embed = b.getAttributeNS(REL_NS, 'embed') || b.getAttribute('r:embed') || '';
+      return relIds.has(embed);
+    });
+    if (!matchesTarget) continue;
+
+    for (const xfrm of Array.from(drawing.getElementsByTagNameNS(DRAWING_NS, 'xfrm'))) {
+      const rotRaw = xfrm.getAttribute('rot');
+      if (!rotRaw) continue;
+      const quarterTurns = Math.round(Number(rotRaw) / 5400000);
+      xfrm.removeAttribute('rot');
+      xfrm.removeAttribute('flipH');
+      xfrm.removeAttribute('flipV');
+      changed = true;
+
+      if (Math.abs(quarterTurns) % 2 === 1) {
+        const swapExt = (el: Element) => {
+          const cx = el.getAttribute('cx');
+          const cy = el.getAttribute('cy');
+          if (cx && cy) {
+            el.setAttribute('cx', cy);
+            el.setAttribute('cy', cx);
+          }
+        };
+        for (const ext of Array.from(xfrm.getElementsByTagNameNS(DRAWING_NS, 'ext'))) {
+          swapExt(ext);
+        }
+        for (const wpExt of Array.from(drawing.getElementsByTagNameNS('*', 'extent'))) {
+          swapExt(wpExt);
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    zip.file('word/document.xml', new XMLSerializer().serializeToString(xmlDoc));
+  }
+}
+
 export async function renderArrestDocxBlob(
   templateBuffer: ArrayBuffer,
   fields: CaseFields,
@@ -592,26 +656,22 @@ export async function renderArrestDocxBlob(
     zip.file('word/document.xml', updatedXml);
   }
 
-  // Swap embedded evidence photos if user uploaded replacements
-  if (photos?.scalePhoto && zip.file('word/media/image2.jpeg')) {
-    const bytes = await dataUrlToJpegUint8Array(photos.scalePhoto);
-    zip.file('word/media/image2.jpeg', bytes);
-  }
-  if (photos?.xrayPhoto && zip.file('word/media/image3.jpeg')) {
-    const bytes = await dataUrlToJpegUint8Array(photos.xrayPhoto);
-    zip.file('word/media/image3.jpeg', bytes);
-  }
-  if (photos?.scenePhoto && zip.file('word/media/image4.jpeg')) {
-    const bytes = await dataUrlToJpegUint8Array(photos.scenePhoto);
-    zip.file('word/media/image4.jpeg', bytes);
-  }
-  if (photos?.custodyPhoto && zip.file('word/media/image5.jpeg')) {
-    const bytes = await dataUrlToJpegUint8Array(photos.custodyPhoto);
-    zip.file('word/media/image5.jpeg', bytes);
-  }
-  if (photos?.bagPhoto && zip.file('word/media/image6.jpeg')) {
-    const bytes = await dataUrlToJpegUint8Array(photos.bagPhoto);
-    zip.file('word/media/image6.jpeg', bytes);
+  // Swap embedded evidence photos if user uploaded replacements & clear template frame rotation
+  const photoSlots: [keyof EvidencePhotos, string][] = [
+    ['scalePhoto', 'media/image2.jpeg'],
+    ['xrayPhoto', 'media/image3.jpeg'],
+    ['scenePhoto', 'media/image4.jpeg'],
+    ['custodyPhoto', 'media/image5.jpeg'],
+    ['bagPhoto', 'media/image6.jpeg'],
+  ];
+  for (const [key, mediaRel] of photoSlots) {
+    const dataUrl = photos?.[key];
+    const zipMediaPath = `word/${mediaRel}`;
+    if (dataUrl && zip.file(zipMediaPath)) {
+      const bytes = await dataUrlToJpegUint8Array(dataUrl);
+      zip.file(zipMediaPath, bytes);
+      clearDrawingRotationForMedia(zip, mediaRel);
+    }
   }
 
   const doc = new Docxtemplater(zip, {
