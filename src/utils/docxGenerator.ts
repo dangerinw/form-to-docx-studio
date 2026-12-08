@@ -435,19 +435,43 @@ function injectOfficersIntoArrestXml(
 function injectOfficersIntoMapXml(
   xmlString: string,
   officers: ArrestOfficer[],
-  supervisorName: string
+  supervisorName: string,
+  suspectName: string,
+  interpreterName: string
 ): string {
   const parser = new DOMParser();
   const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
   const tbl = xmlDoc.getElementsByTagNameNS(W_NS, 'tbl')[0];
   if (!tbl) return xmlString;
 
-  const rows = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr'));
-  const sigRow = rows[2];
-  if (!sigRow) return xmlString;
+  // Balance Col 0 and Col 1 widths evenly (5166 + 5166 = 10332 dxa, keeping Col 2 at 3969 dxa)
+  // so both columns share identical signature widths & fit long role titles on one line
+  const tblGrid = tbl.getElementsByTagNameNS(W_NS, 'tblGrid')[0];
+  if (tblGrid) {
+    const gridCols = Array.from(tblGrid.getElementsByTagNameNS(W_NS, 'gridCol'));
+    if (gridCols.length >= 2) {
+      gridCols[0].setAttributeNS(W_NS, 'w:w', '5166');
+      gridCols[1].setAttributeNS(W_NS, 'w:w', '5166');
+    }
+  }
 
+  const rows = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr'));
+  for (const r of rows) {
+    const tcs = Array.from(r.getElementsByTagNameNS(W_NS, 'tc'));
+    for (let ci = 0; ci < 2 && ci < tcs.length; ci++) {
+      const tcPr = tcs[ci].getElementsByTagNameNS(W_NS, 'tcPr')[0];
+      const tcW = tcPr?.getElementsByTagNameNS(W_NS, 'tcW')[0];
+      if (tcW) tcW.setAttributeNS(W_NS, 'w:w', '5166');
+    }
+  }
+
+  const topRow = rows[0];
+  const sigRow = rows[2];
+  if (!topRow || !sigRow) return xmlString;
+
+  const topCells = Array.from(topRow.getElementsByTagNameNS(W_NS, 'tc'));
   const cells = Array.from(sigRow.getElementsByTagNameNS(W_NS, 'tc'));
-  if (cells.length < 3) return xmlString;
+  if (topCells.length < 2 || cells.length < 3) return xmlString;
 
   const clearCellKeepPr = (tc: Element) => {
     const children = Array.from(tc.childNodes);
@@ -458,7 +482,28 @@ function injectOfficersIntoMapXml(
     }
   };
 
+  clearCellKeepPr(topCells[0]);
+  clearCellKeepPr(topCells[1]);
   cells.forEach(clearCellKeepPr);
+
+  const MAP_SIG_DOTS = '................................';
+  const mapDotCenter = measureTextDxa('(ลงชื่อ)') + Math.round(measureTextDxa(MAP_SIG_DOTS) / 2);
+
+  const appendMapSigBlock = (cell: Element, roleLabel: string, rawName: string) => {
+    const nameText = rawName.trim() ? rawName.trim() : '                          ';
+    const fullName = `(${nameText})`;
+    const nameIndent = Math.max(0, mapDotCenter - Math.round(measureTextDxa(fullName) / 2));
+    cell.appendChild(
+      createStyledParagraph(xmlDoc, `(ลงชื่อ)${MAP_SIG_DOTS}${roleLabel}`, '32', 'left', '40', '0', 0)
+    );
+    cell.appendChild(
+      createStyledParagraph(xmlDoc, fullName, '32', 'left', '0', '40', nameIndent)
+    );
+  };
+
+  // Row 0: Suspect (Col 0) & Interpreter (Col 1) with the exact same geometry as Row 2
+  appendMapSigBlock(topCells[0], 'ผู้ต้องหา', suspectName);
+  appendMapSigBlock(topCells[1], 'ล่าม', interpreterName);
 
   const list =
     officers.length > 0
@@ -468,62 +513,17 @@ function injectOfficersIntoMapXml(
           { id: 'm2', name: '', role: 'ผู้จับกุม/ผู้บันทึก' },
         ];
 
-  // Distribute arresting officers across Cell 0 & Cell 1 only (Cell 2 is vMerge'd with Row 0)
-  // Match Row 0 font size (16pt / sz="32") and horizontal alignment across both columns
-  const MAP_SIG_DOTS = '......................';
-  const mapDotCenter = measureTextDxa('(ลงชื่อ)') + Math.round(measureTextDxa(MAP_SIG_DOTS) / 2);
-  const getColBaseIndent = (colIdx: number) => (colIdx === 0 ? 260 : 0);
-  const bucketCount = 2;
+  // Row 2: Distribute arresting officers across Cell 0 & Cell 1 only (Cell 2 is vMerge'd with Row 0)
   list.forEach((off, idx) => {
-    const colIdx = idx % bucketCount;
-    const baseIndent = getColBaseIndent(colIdx);
+    const colIdx = idx % 2;
     const roleText = (off.role || 'ผู้จับกุม').trim();
     const displayRole = roleText.startsWith('เจ้าหน้าที่') ? roleText : `เจ้าหน้าที่${roleText}`;
-    const nameText = off.name.trim() ? off.name.trim() : '                          ';
-    const fullName = `(${nameText})`;
-    const nameIndent = Math.max(
-      baseIndent,
-      baseIndent + mapDotCenter - Math.round(measureTextDxa(fullName) / 2)
-    );
-    cells[colIdx].appendChild(
-      createStyledParagraph(
-        xmlDoc,
-        `(ลงชื่อ)${MAP_SIG_DOTS}${displayRole}`,
-        '32',
-        'left',
-        '40',
-        '0',
-        baseIndent
-      )
-    );
-    cells[colIdx].appendChild(
-      createStyledParagraph(xmlDoc, fullName, '32', 'left', '0', '40', nameIndent)
-    );
+    appendMapSigBlock(cells[colIdx], displayRole, off.name);
   });
 
-  // Put supervisor visibly in Cell 0 or Cell 1 (whichever balances rows; Cell 2 is vertically merged!)
+  // Put supervisor visibly in Cell 0 or Cell 1 (whichever balances rows)
   const supColIdx = list.length % 2 === 1 ? 1 : 0;
-  const supBaseIndent = getColBaseIndent(supColIdx);
-  const supName = supervisorName.trim() ? supervisorName.trim() : '                          ';
-  const supFullName = `(${supName})`;
-  const supIndent = Math.max(
-    supBaseIndent,
-    supBaseIndent + mapDotCenter - Math.round(measureTextDxa(supFullName) / 2)
-  );
-  cells[supColIdx].appendChild(
-    createStyledParagraph(
-      xmlDoc,
-      `(ลงชื่อ)${MAP_SIG_DOTS}เจ้าหน้าที่ผู้ควบคุมการจับกุม`,
-      '32',
-      'left',
-      '40',
-      '0',
-      supBaseIndent
-    )
-  );
-  cells[supColIdx].appendChild(
-    createStyledParagraph(xmlDoc, supFullName, '32', 'left', '0', '40', supIndent)
-  );
+  appendMapSigBlock(cells[supColIdx], 'เจ้าหน้าที่ผู้ควบคุมการจับกุม', supervisorName);
 
   return new XMLSerializer().serializeToString(xmlDoc);
 }
@@ -607,7 +607,13 @@ export async function renderMapDocxBlob(
   const zip = new PizZip(mapTemplateBuffer);
   const docEntry = zip.file('word/document.xml');
   if (docEntry) {
-    const updatedXml = injectOfficersIntoMapXml(docEntry.asText(), officers, fields.ผู้ควบคุม);
+    const updatedXml = injectOfficersIntoMapXml(
+      docEntry.asText(),
+      officers,
+      fields.ผู้ควบคุม,
+      fields.ชื่อผู้ต้องหา,
+      fields.ชื่อล่าม
+    );
     zip.file('word/document.xml', updatedXml);
   }
 
